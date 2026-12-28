@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+from decimal import Decimal
 
 SCHEMA_SQL = """
 CREATE SCHEMA IF NOT EXISTS urbancart;
@@ -229,11 +230,164 @@ def load_sales(conn, business_date: dt.date, batches: dict) -> None:
                     conn.rollback()
                     raise
 
+
 def build_daily_summary(conn, business_date: dt.date) -> None:
     """T6. (Re)build daily_store_sales for this business day."""
-    raise NotImplementedError
+
+    try:
+        with conn.cursor() as cur:
+
+            # 1. Shu kunning eski mart ma'lumotlarini o'chiramiz
+            cur.execute(
+                """
+                DELETE FROM urbancart.daily_store_sales
+                WHERE business_date = %s
+                """,
+                (business_date,)
+            )
+
+            # 2. Yangi kunlik statistikani hisoblaymiz
+            cur.execute(
+                """
+                INSERT INTO urbancart.daily_store_sales (
+                    business_date,
+                    store_id,
+                    receipts,
+                    items,
+                    gross_amount,
+                    refunds_amount,
+                    net_amount
+                )
+                SELECT
+                    a.business_date,
+                    a.store_id,
+
+                    -- Faqat sotuv mavjud cheklarni hisoblash
+                    COUNT(DISTINCT CASE
+                        WHEN s.qty > 0 THEN s.receipt_id
+                    END)::integer,
+
+                    -- Sotilgan mahsulotlar miqdori
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN s.qty > 0 THEN s.qty
+                                ELSE 0
+                            END
+                        ), 0
+                    ),
+
+                    -- Umumiy sotuv summasi
+                    COALESCE(
+                        SUM(
+                            CASE
+                                WHEN s.qty > 0 THEN s.amount
+                                ELSE 0
+                            END
+                        ), 0
+                    ),
+
+                    -- Refund summasi musbat ko'rinishda
+                    COALESCE(
+                        -SUM(
+                            CASE
+                                WHEN s.qty < 0 THEN s.amount
+                                ELSE 0
+                            END
+                        ), 0
+                    ),
+
+                    -- Sof savdo summasi
+                    COALESCE(SUM(s.amount), 0)
+
+                FROM urbancart.load_audit AS a
+
+                LEFT JOIN urbancart.sales_lines AS s
+                    ON s.business_date = a.business_date
+                    AND s.store_id = a.store_id
+
+                WHERE a.business_date = %s
+
+                GROUP BY
+                    a.business_date,
+                    a.store_id
+                """,
+                (business_date,)
+            )
+
+        # 3. O'zgarishlarni saqlash
+        conn.commit()
+
+    except Exception:
+        # Xatolik yuz bersa, eski mart holatini tiklash
+        conn.rollback()
+        raise
 
 
-def check_quality(conn, business_date: dt.date, max_reject_rate: float) -> list[str]:
-    """T7. [] when the day is fine, else e.g. ['HIGH_REJECTS:S08'] or ['NO_DATA']."""
-    raise NotImplementedError
+
+def check_quality(
+    conn,
+    business_date: dt.date,
+    max_reject_rate: float
+) -> list[str]:
+   
+
+    try:
+        with conn.cursor() as cur:
+
+            # 1. Get loading statistics for this business day.
+            cur.execute(
+                """
+                SELECT
+                    store_id,
+                    rows_read,
+                    rows_rejected
+                FROM urbancart.load_audit
+                WHERE business_date = %s
+                ORDER BY store_id
+                """,
+                (business_date,)
+            )
+
+            audit_rows = cur.fetchall()
+
+        # 2. No store was loaded.
+        if not audit_rows:
+            conn.commit()
+            return ["NO_DATA"]
+
+        # 3. Convert the threshold to Decimal
+        # to avoid floating-point comparison problems.
+        max_rate = Decimal(str(max_reject_rate))
+
+        problems = []
+
+        # 4. Check every store.
+        for store_id, rows_read, rows_rejected in audit_rows:
+
+            # Stores with zero rows are considered fine.
+            if rows_read == 0:
+                continue
+
+            # Calculate reject rate.
+            reject_rate = (
+                Decimal(rows_rejected) / Decimal(rows_read)
+            )
+
+            # Only rates strictly greater than the limit fail.
+            if reject_rate > max_rate:
+                problems.append(
+                    f"HIGH_REJECTS:{store_id}"
+                )
+
+        # 5. Finish the database transaction.
+        conn.commit()
+
+        # The results are already sorted by store_id.
+        return problems
+
+    except Exception:
+        # Database errors must not leave an open transaction.
+        conn.rollback()
+        raise
+
